@@ -1,0 +1,619 @@
+namespace hemara
+
+@derive(Eq)
+pub enum Value {
+    Nil
+    Bool(bool)
+    Num(f64)
+    Str(str)
+    List(u64)
+    Map(u64)
+    Func(u64)
+    Native(str)
+}
+
+pub struct FuncObj {
+    pub name: str
+    pub params: Vec<str>
+    pub body: Vec<Stmt>
+    pub env: u64
+}
+
+pub struct Env {
+    pub vars: Map<str, Value>
+    pub parent: Option<u64>
+}
+
+pub enum Flow {
+    Next
+    Return(Value)
+    Break
+    Continue
+}
+
+pub struct Interp {
+    pub lists: Vec<Vec<Value>>
+    pub maps: Vec<Map<str, Value>>
+    pub funcs: Vec<FuncObj>
+    pub envs: Vec<Env>
+    pub out: str
+    pub depth: u64
+    pub echo: bool
+    pub max_depth: u64
+    pub loops: u64
+    pub funcs_running: u64
+    pub stdin_buf: Vec<u8>
+    pub stdin_eof: bool
+    pub ret_line: u64
+    pub ret_col: u64
+}
+
+pub fn new_interp() -> Interp {
+    let envs: Vec<Env> = []
+    envs.push(Env { vars: Map.new<str, Value>(), parent: Option.None })
+    let it = Interp { lists: [], maps: [], funcs: [], envs: envs, out: "", echo: false, depth: 0, max_depth: 150, loops: 0, funcs_running: 0, stdin_buf: [], stdin_eof: false, ret_line: 1, ret_col: 1 }
+    for name in ["print", "len", "push", "pop", "str", "num", "int", "keys", "values", "type", "range", "has", "remove", "clock", "assert", "join", "split", "upper", "lower", "slice", "contains", "abs", "floor", "ceil", "round", "sqrt", "min", "max", "sort", "reverse", "insert", "chars", "ord", "chr", "pow", "input"] {
+        it.envs[0].vars.insert(name.clone(), Value.Native(name.clone()))
+    it.envs[0].vars.insert("args", Value.List(0))
+    it.lists.push([])
+    }
+    it
+}
+
+// ---------- formatting ----------
+
+pub fn fmt_num(n: f64) -> str {
+    if n.is_nan() { return "nan" }
+    if n.is_infinite() { return if n > 0.0 { "inf" } else { "-inf" } }
+    if n == n.trunc() && n.abs() < 9007199254740992.0 {
+        let i = n.to_i64()
+        return "${i}"
+    }
+    "${n}"
+}
+
+fn quote_str(s: str) -> str {
+    let o = "\""
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == 34 { o.push("\\\"") }
+        else if b == 92 { o.push("\\\\") }
+        else if b == 10 { o.push("\\n") }
+        else if b == 9 { o.push("\\t") }
+        else { o.push(s[i..i + 1]) }
+    }
+    o.push("\"")
+    o
+}
+
+/// Text form used by print (strings bare).
+pub fn display(it: Interp, v: Value) -> str {
+    show_value(it, v, false, 0)
+}
+
+/// Text form used in the REPL and inside lists (strings quoted).
+pub fn repr(it: Interp, v: Value) -> str {
+    show_value(it, v, true, 0)
+}
+
+fn show_value(it: Interp, v: Value, quoted: bool, depth: u64) -> str {
+    match v {
+        Value.Nil => "nil",
+        Value.Bool(b) => if b { "true" } else { "false" },
+        Value.Num(n) => fmt_num(n),
+        Value.Str(s) => if quoted { quote_str(s) } else { s.clone() },
+        Value.List(id) => {
+            if depth > 40 { return "[...]" }
+            let parts: Vec<str> = []
+            for x in it.lists[id] { parts.push(show_value(it, x, true, depth + 1)) }
+            let o = "["
+            o.push(std.text.join(parts, ", "))
+            o.push("]")
+            o
+        },
+        Value.Map(id) => {
+            if depth > 40 { return "{...}" }
+            let parts: Vec<str> = []
+            for k in it.maps[id].keys_view() {
+                let val = it.maps[id].get(k.clone()) catch { std.NotFound { .. } => Value.Nil }
+                let p = quote_str(k)
+                p.push(": ")
+                p.push(show_value(it, val, true, depth + 1))
+                parts.push(p)
+            }
+            let o = "{"
+            o.push(std.text.join(parts, ", "))
+            o.push("}")
+            o
+        },
+        Value.Func(id) => {
+            let f = it.funcs[id].name.clone()
+            if f == "" { "<fn>" } else { "<fn ${f}>" }
+        },
+        Value.Native(n) => "<builtin ${n}>",
+    }
+}
+
+pub fn type_name(v: Value) -> str {
+    match v {
+        Value.Nil => "nil",
+        Value.Bool(_) => "bool",
+        Value.Num(_) => "number",
+        Value.Str(_) => "string",
+        Value.List(_) => "list",
+        Value.Map(_) => "map",
+        Value.Func(_) => "function",
+        Value.Native(_) => "function",
+    }
+}
+
+pub fn truthy(v: Value) -> bool {
+    match v {
+        Value.Nil => false,
+        Value.Bool(b) => b,
+        _ => true,
+    }
+}
+
+fn values_equal(it: Interp, a: Value, b: Value, depth: u64) -> bool {
+    if depth > 60 { return false }
+    match (a, b) {
+        (Value.Nil, Value.Nil) => true,
+        (Value.Bool(x), Value.Bool(y)) => x == y,
+        (Value.Num(x), Value.Num(y)) => x == y,
+        (Value.Str(x), Value.Str(y)) => x == y,
+        (Value.List(x), Value.List(y)) => {
+            if x == y { return true }
+            if it.lists[x].len() != it.lists[y].len() { return false }
+            loop (i: u64 = 0) {
+                if i >= it.lists[x].len() { break true }
+                if !values_equal(it, it.lists[x][i].clone(), it.lists[y][i].clone(), depth + 1) { break false }
+                continue(i + 1)
+            }
+        },
+        (Value.Map(x), Value.Map(y)) => {
+            if x == y { return true }
+            if it.maps[x].len() != it.maps[y].len() { return false }
+            let same = true
+            for k in it.maps[x].keys_view() {
+                let va = it.maps[x].get(k.clone()) catch { std.NotFound { .. } => Value.Nil }
+                if it.maps[y].get_view(k.clone()) is .Some(vb) {
+                    if !values_equal(it, va, vb.clone(), depth + 1) { same = false }
+                } else {
+                    same = false
+                }
+            }
+            same
+        },
+        (Value.Func(x), Value.Func(y)) => x == y,
+        (Value.Native(x), Value.Native(y)) => x == y,
+        _ => false,
+    }
+}
+
+// ---------- environments ----------
+
+fn env_new(mut it: Interp, parent: u64) -> u64 {
+    it.envs.push(Env { vars: Map.new<str, Value>(), parent: Option.Some(parent) })
+    it.envs.len() - 1
+}
+
+fn lookup(it: Interp, env: u64, name: str) -> Option<Value> {
+    let e = env
+    loop {
+        if it.envs[e].vars.get_view(name) is .Some(v) { break Option.Some(v.to_owned()) }
+        if it.envs[e].parent is .Some(p) {
+            e = p
+        } else {
+            break Option.None
+        }
+    }
+}
+
+fn assign_existing(mut it: Interp, env: u64, name: str, v: Value) -> bool {
+    let e = env
+    loop {
+        if it.envs[e].vars.contains(name) {
+            it.envs[e].vars.insert(name.clone(), v.clone())
+            break true
+        }
+        if it.envs[e].parent is .Some(p) {
+            e = p
+        } else {
+            break false
+        }
+    }
+}
+
+fn define(mut it: Interp, env: u64, name: str, v: Value) {
+    it.envs[env].vars.insert(name.clone(), v.clone())
+}
+
+// ---------- evaluation ----------
+
+fn eval_expr(mut it: Interp, e: Expr, env: u64) -> Value needs { std.sys.Stdio } fails { LangError } {
+    match e.clone() {
+        Expr.Num(n) => Value.Num(n),
+        Expr.Str(s) => Value.Str(s),
+        Expr.Bool(b) => Value.Bool(b),
+        Expr.Nil => Value.Nil,
+        Expr.Var { name, line, col } => {
+            if lookup(it, env, name) is .Some(v) { v } else { fail err("undefined variable '${name}'", line, col, name.len()) }
+        },
+        Expr.List(items) => {
+            let vals: Vec<Value> = []
+            for x in items { vals.push(eval_expr(mut it, x, env)?) }
+            it.lists.push(vals)
+            Value.List(it.lists.len() - 1)
+        },
+        Expr.MapLit { entries, line, col } => {
+            let m: Map<str, Value> = Map.new<str, Value>()
+            for en in entries {
+                let k = eval_expr(mut it, en.key, env)?
+                let v = eval_expr(mut it, en.value, env)?
+                let ks = map_key(it, k, line, col)?
+                m.insert(ks, v)
+            }
+            it.maps.push(m)
+            Value.Map(it.maps.len() - 1)
+        },
+        Expr.Unary { op, e: inner, line, col } => {
+            let v = eval_expr(mut it, inner, env)?
+            if op == "-" {
+                if v is Value.Num(n) { Value.Num(-n) } else { fail err("unary '-' needs a number, got ${type_name(v)}", line, col, 1) }
+            } else {
+                Value.Bool(!truthy(v))
+            }
+        },
+        Expr.Logic { op, l, r } => {
+            let lv = eval_expr(mut it, l, env)?
+            if op == "and" {
+                if !truthy(lv) { lv } else { eval_expr(mut it, r, env)? }
+            } else {
+                if truthy(lv) { lv } else { eval_expr(mut it, r, env)? }
+            }
+        },
+        Expr.Binary { op, l, r, line, col } => {
+            let lv = eval_expr(mut it, l, env)?
+            let rv = eval_expr(mut it, r, env)?
+            binary(mut it, op, lv, rv, line, col)?
+        },
+        Expr.Index { obj, idx, line, col } => {
+            let o = eval_expr(mut it, obj, env)?
+            let i = eval_expr(mut it, idx, env)?
+            get_index(it, o, i, line, col)?
+        },
+        Expr.Func { name, params, body, line, col } => {
+            let _ = line
+            let _ = col
+            it.funcs.push(FuncObj { name: name, params: params, body: body, env: env })
+            Value.Func(it.funcs.len() - 1)
+        },
+        Expr.Call { callee, args, line, col } => {
+            let f = eval_expr(mut it, callee, env)?
+            let vals: Vec<Value> = []
+            for a in args { vals.push(eval_expr(mut it, a, env)?) }
+            call_value(mut it, f, vals, line, col)?
+        },
+    }
+}
+
+fn map_key(it: Interp, k: Value, line: u64, col: u64) -> str fails { LangError } {
+    match k {
+        Value.Str(s) => s.clone(),
+        Value.Num(n) => fmt_num(n),
+        Value.Bool(b) => if b { "true" } else { "false" },
+        _ => fail err("map keys must be strings or numbers, got ${type_name(k)}", line, col, 1),
+    }
+}
+
+fn binary(mut it: Interp, op: str, lv: Value, rv: Value, line: u64, col: u64) -> Value fails { LangError } {
+    if op == "==" { return Value.Bool(values_equal(it, lv, rv, 0)) }
+    if op == "!=" { return Value.Bool(!values_equal(it, lv, rv, 0)) }
+    if op == "+" {
+        match (lv.clone(), rv.clone()) {
+            (Value.Num(a), Value.Num(b)) => return Value.Num(a + b),
+            (Value.Str(a), Value.Str(b)) => {
+                let s = a.clone()
+                s.push(b)
+                return Value.Str(s)
+            },
+            (Value.Str(a), _) => {
+                let s = a.clone()
+                s.push(display(it, rv))
+                return Value.Str(s)
+            },
+            (_, Value.Str(b)) => {
+                let s = display(it, lv)
+                s.push(b)
+                return Value.Str(s)
+            },
+            (Value.List(a), Value.List(b)) => {
+                let vals = it.lists[a].clone()
+                vals.append_cloned(it.lists[b])
+                it.lists.push(vals)
+                return Value.List(it.lists.len() - 1)
+            },
+            _ => {},
+        }
+    }
+    match (lv.clone(), rv.clone()) {
+        (Value.Num(a), Value.Num(b)) => {
+            if op == "-" { return Value.Num(a - b) }
+            if op == "*" { return Value.Num(a * b) }
+            if op == "/" {
+                if b == 0.0 { fail err("division by zero", line, col, 1) }
+                return Value.Num(a / b)
+            }
+            if op == "%" {
+                if b == 0.0 { fail err("modulo by zero", line, col, 1) }
+                // floored modulo, like Python
+                let r = a % b
+                let adj = if r != 0.0 && ((r < 0.0) != (b < 0.0)) { r + b } else { r }
+                return Value.Num(adj)
+            }
+            if op == "<" { return Value.Bool(a < b) }
+            if op == "<=" { return Value.Bool(a <= b) }
+            if op == ">" { return Value.Bool(a > b) }
+            if op == ">=" { return Value.Bool(a >= b) }
+        },
+        (Value.Str(a), Value.Str(b)) => {
+            let c = std.text.cmp(a, b)
+            if op == "<" { return Value.Bool(c is .Less) }
+            if op == "<=" { return Value.Bool(!(c is .Greater)) }
+            if op == ">" { return Value.Bool(c is .Greater) }
+            if op == ">=" { return Value.Bool(!(c is .Less)) }
+            if op == "*" {
+                fail err("cannot multiply two strings", line, col, 1)
+            }
+        },
+        (Value.Str(a), Value.Num(b)) => {
+            if op == "*" {
+                if b < 0.0 || b != b.trunc() { fail err("string repeat count must be a non-negative whole number", line, col, 1) }
+                return Value.Str(std.text.repeat(a, b.to_u64()))
+            }
+        },
+        _ => {},
+    }
+    fail err("unsupported operand types for '${op}': ${type_name(lv)} and ${type_name(rv)}", line, col, op.len())
+}
+
+fn norm_index(i: f64, len: u64, line: u64, col: u64) -> u64 fails { LangError } {
+    if i != i.trunc() { fail err("index must be a whole number", line, col, 1) }
+    let k = if i < 0.0 { len.to_i64() + i.to_i64() } else { i.to_i64() }
+    if k < 0 || k.to_u64() >= len { fail err("index ${fmt_num(i)} out of range for length ${len}", line, col, 1) }
+    k.to_u64()
+}
+
+fn get_index(it: Interp, o: Value, i: Value, line: u64, col: u64) -> Value fails { LangError } {
+    match o {
+        Value.List(id) => {
+            if i is Value.Num(n) {
+                let k = norm_index(n, it.lists[id].len(), line, col)?
+                it.lists[id][k].clone()
+            } else {
+                fail err("list index must be a number, got ${type_name(i)}", line, col, 1)
+            }
+        },
+        Value.Str(s) => {
+            if i is Value.Num(n) {
+                let chars = split_chars(s)
+                let k = norm_index(n, chars.len(), line, col)?
+                Value.Str(chars[k].clone())
+            } else {
+                fail err("string index must be a number, got ${type_name(i)}", line, col, 1)
+            }
+        },
+        Value.Map(id) => {
+            let k = map_key(it, i, line, col)?
+            if it.maps[id].get_view(k) is .Some(v) { v.to_owned() } else { Value.Nil }
+        },
+        _ => fail err("cannot index a ${type_name(o)}", line, col, 1),
+    }
+}
+
+pub fn split_chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0u64
+    while i < s.len() {
+        let j = i + 1
+        while j < s.len() && !s.is_char_boundary(j) { j += 1 }
+        out.push(s[i..j].clone())
+        i = j
+    }
+    out
+}
+
+fn call_value(mut it: Interp, f: Value, args: Vec<Value>, line: u64, col: u64) -> Value needs { std.sys.Stdio } fails { LangError } {
+    match f {
+        Value.Native(name) => call_native(mut it, name, args, line, col)?,
+        Value.Func(id) => {
+            if it.depth >= it.max_depth { fail err("maximum call depth (${it.max_depth}) exceeded", line, col, 1) }
+            let fo = it.funcs[id].clone()
+            if args.len() != fo.params.len() {
+                let nm = if fo.name == "" { "anonymous function" } else { fo.name.clone() }
+                fail err("${nm} takes ${fo.params.len()} argument(s), got ${args.len()}", line, col, 1)
+            }
+            let e = env_new(mut it, fo.env)
+            for k in 0..fo.params.len() { define(mut it, e, fo.params[k], args[k].clone()) }
+            it.depth += 1
+            let saved_loops = it.loops
+            it.loops = 0
+            it.funcs_running += 1
+            let flow = exec_block(mut it, fo.body, e) catch { err0 => {
+                it.depth -= 1
+                it.loops = saved_loops
+                it.funcs_running -= 1
+                fail err0
+            } }
+            it.depth -= 1
+            it.loops = saved_loops
+            it.funcs_running -= 1
+            match flow {
+                Flow.Return(v) => v,
+                _ => Value.Nil,
+            }
+        },
+        _ => fail err("${type_name(f)} is not callable", line, col, 1),
+    }
+}
+
+// ---------- statements ----------
+
+fn exec_block(mut it: Interp, body: Vec<Stmt>, env: u64) -> Flow needs { std.sys.Stdio } fails { LangError } {
+    for s in body {
+        let f = exec_stmt(mut it, s, env)?
+        if !(f is Flow.Next) { return f }
+    }
+    Flow.Next
+}
+
+fn exec_stmt(mut it: Interp, s: Stmt, env: u64) -> Flow needs { std.sys.Stdio } fails { LangError } {
+    match s {
+        Stmt.Let { name, value, line, col } => {
+            let _ = line
+            let _ = col
+            let v = eval_expr(mut it, value, env)?
+            define(mut it, env, name, v)
+            Flow.Next
+        },
+        Stmt.Assign { target, value, line, col } => {
+            let v = eval_expr(mut it, value, env)?
+            match target {
+                Expr.Var { name, line: vl, col: vc } => {
+                    if !assign_existing(mut it, env, name, v) {
+                        fail err("undefined variable '${name}' (use 'let ${name} = ...' to create it)", vl, vc, name.len())
+                    }
+                },
+                Expr.Index { obj, idx, line: il, col: ic } => {
+                    let o = eval_expr(mut it, obj, env)?
+                    let i = eval_expr(mut it, idx, env)?
+                    set_index(mut it, o, i, v, il, ic)?
+                },
+                _ => fail err("invalid assignment target", line, col, 1),
+            }
+            Flow.Next
+        },
+        Stmt.ExprStmt(e) => {
+            let v = eval_expr(mut it, e, env)?
+            if it.echo && !(v is Value.Nil) {
+                it.out.push(repr(it, v))
+                it.out.push("\n")
+            }
+            Flow.Next
+        },
+        Stmt.If { branches, otherwise } => {
+            for b in branches {
+                let c = eval_expr(mut it, b.cond, env)?
+                if truthy(c) {
+                    let inner = env_new(mut it, env)
+                    return exec_block(mut it, b.body, inner)?
+                }
+            }
+            let inner = env_new(mut it, env)
+            exec_block(mut it, otherwise, inner)?
+        },
+        Stmt.While { cond, body } => {
+            it.loops += 1
+            let result = Flow.Next
+            loop {
+                let c = eval_expr(mut it, cond, env) catch { e => {
+                    it.loops -= 1
+                    fail e
+                } }
+                if !truthy(c) { break }
+                let inner = env_new(mut it, env)
+                let f = exec_block(mut it, body, inner) catch { e => {
+                    it.loops -= 1
+                    fail e
+                } }
+                if f is Flow.Break { break }
+                if f is Flow.Return(_) {
+                    result = f
+                    break
+                }
+            }
+            it.loops -= 1
+            result
+        },
+        Stmt.For { name, iter, body, line, col } => {
+            let seq = eval_expr(mut it, iter, env)?
+            let items: Vec<Value> = []
+            match seq {
+                Value.List(id) => { for x in it.lists[id] { items.push(x.clone()) } },
+                Value.Str(t) => { for c in split_chars(t) { items.push(Value.Str(c.clone())) } },
+                Value.Map(id) => { for k in it.maps[id].keys_view() { items.push(Value.Str(k.clone())) } },
+                _ => fail err("cannot iterate over a ${type_name(seq)}", line, col, 1),
+            }
+            it.loops += 1
+            let result = Flow.Next
+            for x in items {
+                let inner = env_new(mut it, env)
+                define(mut it, inner, name, x)
+                let f = exec_block(mut it, body, inner) catch { e => {
+                    it.loops -= 1
+                    fail e
+                } }
+                if f is Flow.Break { break }
+                if f is Flow.Return(_) {
+                    result = f
+                    break
+                }
+            }
+            it.loops -= 1
+            result
+        },
+        Stmt.Return { value, line, col } => {
+            it.ret_line = line
+            it.ret_col = col
+            if value is .Some(e) {
+                Flow.Return(eval_expr(mut it, e, env)?)
+            } else {
+                Flow.Return(Value.Nil)
+            }
+        },
+        Stmt.Break { line, col } => {
+            if it.loops == 0 { fail err("'break' outside a loop", line, col, 5) }
+            Flow.Break
+        },
+        Stmt.Continue { line, col } => {
+            if it.loops == 0 { fail err("'continue' outside a loop", line, col, 8) }
+            Flow.Continue
+        },
+        Stmt.Block(body) => {
+            let inner = env_new(mut it, env)
+            exec_block(mut it, body, inner)?
+        },
+    }
+}
+
+fn set_index(mut it: Interp, o: Value, i: Value, v: Value, line: u64, col: u64) -> () fails { LangError } {
+    match o {
+        Value.List(id) => {
+            if i is Value.Num(n) {
+                let k = norm_index(n, it.lists[id].len(), line, col)?
+                it.lists[id][k] = v.clone()
+            } else {
+                fail err("list index must be a number, got ${type_name(i)}", line, col, 1)
+            }
+        },
+        Value.Map(id) => {
+            let k = map_key(it, i, line, col)?
+            it.maps[id].insert(k, v.clone())
+        },
+        _ => fail err("cannot assign into a ${type_name(o)}", line, col, 1),
+    }
+}
+
+/// Runs parsed statements in the global scope. Output from print (and echoed
+/// expression results when echo is set) is appended to it.out.
+pub fn run_program(mut it: Interp, body: Vec<Stmt>) -> () needs { std.sys.Stdio } fails { LangError } {
+    let f = exec_block(mut it, body, 0)?
+    if f is Flow.Return(_) && it.funcs_running == 0 { fail err("'return' outside a function", it.ret_line, it.ret_col, 6) }
+}
+
+/// Parses and runs source text.
+pub fn run_source(mut it: Interp, src: str) -> () needs { std.sys.Stdio } fails { LangError } {
+    let body = parse(src)?
+    run_program(mut it, body)?
+}

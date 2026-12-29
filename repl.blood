@@ -1,0 +1,316 @@
+namespace hemara
+
+struct Editor {
+    pub history: Vec<str>
+    pub queue: Vec<u8>
+}
+
+fn out(s: str) needs { std.sys.Stdio } {
+    emit(s)
+}
+
+fn redraw(prompt: str, buf: str, cursor: u64) needs { std.sys.Stdio } {
+    let s = "\r"
+    s.push(prompt)
+    s.push(buf)
+    s.push("\x1b[K")
+    let back = split_chars(buf).len() - split_chars(buf[0..cursor]).len()
+    if back > 0 {
+        s.push("\x1b[")
+        s.push("${back}")
+        s.push("D")
+    }
+    out(s)
+}
+
+fn prev_boundary(buf: str, cursor: u64) -> u64 {
+    if cursor == 0 { return 0 }
+    let i = cursor - 1
+    while i > 0 && !buf.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+fn next_boundary(buf: str, cursor: u64) -> u64 {
+    if cursor >= buf.len() { return buf.len() }
+    let i = cursor + 1
+    while i < buf.len() && !buf.is_char_boundary(i) { i += 1 }
+    i
+}
+
+fn remove_range(buf: str, a: u64, b: u64) -> str {
+    let s = buf[0..a].clone()
+    s.push(buf[b..buf.len()])
+    s
+}
+
+fn insert_at(buf: str, at: u64, text: str) -> str {
+    let s = buf[0..at].clone()
+    s.push(text)
+    s.push(buf[at..buf.len()])
+    s
+}
+
+enum ReadResult {
+    Line(str)
+    Eof
+    Interrupt
+}
+
+/// Reads one byte with a timeout. Returns empty when nothing arrived.
+/// Reads one byte, keeping any extra bytes from the same read for later calls.
+/// Returns 256 on timeout or end of input.
+fn read_byte_wait(mut ed: Editor, timeout_ns: u64) -> u64 needs { std.os.Libc } {
+    if ed.queue.len() == 0 {
+        let b = std.bytes.Bytes.new()
+        let _ = std.sys.read_fd_within(0, "hemara", mut b, timeout_ns, false) catch { std.sys.IoError { .. } => 0u64 }
+        for x in std.bytes.Bytes.into_vec(b) { ed.queue.push(x) }
+        if ed.queue.len() == 0 { return 256 }
+    }
+    let first = ed.queue[0].to_u64()
+    let rest: Vec<u8> = []
+    for i in 1..ed.queue.len() { rest.push(ed.queue[i]) }
+    ed.queue = rest
+    first
+}
+
+/// Reads one edited line in raw mode. Supports arrows, Home/End, Backspace,
+/// Delete, Ctrl-A/E/U/K/W, and Up/Down history.
+fn read_line_raw(prompt: str, mut ed: Editor) -> ReadResult needs { std.sys.Stdio, std.os.Libc } {
+    out(prompt)
+    let buf = ""
+    let cursor = 0u64
+    let hist = ed.history.len()
+    let saved = ""
+    loop {
+        let b0 = read_byte_wait(mut ed, 3600000000000)
+        if b0 == 256 { return ReadResult.Eof }
+        let b = b0.to_u8()
+        if b == 13 || b == 10 {
+            out("\r\n")
+            return ReadResult.Line(buf)
+        } else if b == 4 {
+            if buf == "" { return ReadResult.Eof }
+        } else if b == 3 {
+            out("^C\r\n")
+            return ReadResult.Interrupt
+        } else if b == 127 || b == 8 {
+            if cursor > 0 {
+                let p = prev_boundary(buf, cursor)
+                buf = remove_range(buf, p, cursor)
+                cursor = p
+            }
+        } else if b == 1 {
+            cursor = 0
+        } else if b == 5 {
+            cursor = buf.len()
+        } else if b == 21 {
+            buf = buf[cursor..buf.len()].clone()
+            cursor = 0
+        } else if b == 11 {
+            buf = buf[0..cursor].clone()
+        } else if b == 12 {
+            out("\x1b[2J\x1b[H")
+        } else if b == 23 {
+            let p = cursor
+            while p > 0 && buf[prev_boundary(buf, p)..p] == " " { p = prev_boundary(buf, p) }
+            while p > 0 && buf[prev_boundary(buf, p)..p] != " " { p = prev_boundary(buf, p) }
+            buf = remove_range(buf, p, cursor)
+            cursor = p
+        } else if b == 27 {
+            let sq = read_byte_wait(mut ed, 50000000)
+            if sq == 256 {
+                // bare escape
+            } else if sq == 91 || sq == 79 {
+                let cd = read_byte_wait(mut ed, 50000000)
+                if cd != 256 {
+                    let c = cd.to_u8()
+                    if c == 65 {
+                        // up
+                        if hist > 0 {
+                            if hist == ed.history.len() { saved = buf.clone() }
+                            hist -= 1
+                            buf = ed.history[hist].clone()
+                            cursor = buf.len()
+                        }
+                    } else if c == 66 {
+                        if hist < ed.history.len() {
+                            hist += 1
+                            buf = if hist == ed.history.len() { saved.clone() } else { ed.history[hist].clone() }
+                            cursor = buf.len()
+                        }
+                    } else if c == 67 {
+                        cursor = next_boundary(buf, cursor)
+                    } else if c == 68 {
+                        cursor = prev_boundary(buf, cursor)
+                    } else if c == 72 {
+                        cursor = 0
+                    } else if c == 70 {
+                        cursor = buf.len()
+                    } else if c >= 48 && c <= 57 {
+                        let tl = read_byte_wait(mut ed, 50000000)
+                        if c == 51 && tl == 126 {
+                            if cursor < buf.len() {
+                                let nx = next_boundary(buf, cursor)
+                                buf = remove_range(buf, cursor, nx)
+                            }
+                        } else if c == 49 || c == 55 {
+                            cursor = 0
+                        } else if c == 52 || c == 56 {
+                            cursor = buf.len()
+                        }
+                    }
+                }
+            }
+        } else if b >= 32 {
+            // collect a full UTF-8 sequence
+            let seq: Vec<u8> = []
+            seq.push(b)
+            let need = if b >= 240 { 3u64 } else if b >= 224 { 2u64 } else if b >= 192 { 1u64 } else { 0u64 }
+            while seq.len() < need + 1 {
+                let more = read_byte_wait(mut ed, 50000000)
+                if more == 256 { break }
+                seq.push(more.to_u8())
+            }
+            let text = std.text.from_utf8_lossy(seq)
+            buf = insert_at(buf, cursor, text)
+            cursor += text.len()
+        }
+        redraw(prompt, buf, cursor)
+    }
+}
+
+fn read_line_plain(prompt: str, mut reader: std.io.StdinLineReader, interactive: bool) -> Option<str> needs { std.sys.Stdio } {
+    if interactive { out(prompt) }
+    let line = reader.next_line() catch { std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => Option.None }
+    line
+}
+
+fn remember(mut ed: Editor, line: str) {
+    if line.trim() == "" { return }
+    if ed.history.len() > 0 && ed.history[ed.history.len() - 1] == line { return }
+    ed.history.push(line.clone())
+}
+
+pub fn repl(force: bool) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let interactive = std.sys.Stdio.is_tty(0)
+    let _ = force
+    if interactive {
+        repl_raw()
+    } else {
+        repl_plain()
+    }
+}
+
+fn repl_plain() -> u8 needs { std.sys.Host } {
+    let it = new_interp()
+    it.echo = true
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let pending = ""
+    loop {
+        let prompt = if pending == "" { ">>> " } else { "... " }
+        let line = read_line_plain(prompt, mut reader, false)
+        if line is .Some(l) {
+            let t = l.trim()
+            if pending == "" && (t == ":quit" || t == ":exit") { break 0u8 }
+            if pending == "" && t == ":help" {
+                out("Commands: :help  :quit  :exit\n")
+                continue
+            }
+            if pending != "" { pending.push("\n") }
+            pending.push(l)
+            if is_incomplete(pending) { continue }
+            run_pending(mut it, pending)
+            pending = ""
+        } else {
+            if pending != "" { run_pending(mut it, pending) }
+            break 0u8
+        }
+    }
+}
+
+fn run_pending(mut it: Interp, src: str) needs { std.sys.Stdio } {
+    let before = it.out.len()
+    run_source(mut it, src) catch { e => {
+        if it.out.len() > before { out(it.out[before..it.out.len()]) }
+        out(format_error("<repl>", src, e))
+        it.out = ""
+        return
+    } }
+    if it.out.len() > 0 { out(it.out) }
+    it.out = ""
+}
+
+fn repl_raw() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite) catch { std.sys.IoError { .. } => {
+        return repl_plain()
+    } }
+    let mode = std.sys.Tty.raw_mode(tty) catch { std.sys.IoError { .. } => {
+        std.sys.Fs.close_quiet(move tty)
+        return repl_plain()
+    } }
+    out("Hemara ${VERSION} - a small scripting language written in Blood\n")
+    out("Independent project by zatoshi.dev. Type :help for help, :quit or Ctrl-D to exit.\n")
+    let it = new_interp()
+    it.echo = true
+    let ed = Editor { history: [], queue: [] }
+    let pending = ""
+    let code = 0u8
+    loop {
+        let prompt = if pending == "" { ">>> " } else { "... " }
+        let r = read_line_raw(prompt, mut ed)
+        match r {
+            ReadResult.Eof => {
+                out("\r\n")
+                break
+            },
+            ReadResult.Interrupt => {
+                pending = ""
+            },
+            ReadResult.Line(l) => {
+                let t = l.trim()
+                if pending == "" && t == ":quit" || pending == "" && t == ":exit" { break }
+                if pending == "" && t == ":help" {
+                    out("Commands: :help  :quit  :history  :clear\n")
+                    out("Keys: Up/Down history, Left/Right, Home/End, Backspace, Delete, Ctrl-A/E/U/K/W, Ctrl-C cancel, Ctrl-D exit\n")
+                    continue
+                }
+                if pending == "" && t == ":history" {
+                    let i = 0u64
+                    for h in ed.history {
+                        i += 1
+                        out("${i}  ${h}\r\n")
+                    }
+                    continue
+                }
+                if pending == "" && t == ":clear" {
+                    out("\x1b[2J\x1b[H")
+                    continue
+                }
+                remember(mut ed, l)
+                if pending != "" { pending.push("\n") }
+                pending.push(l)
+                if is_incomplete(pending) { continue }
+                run_pending_raw(mut it, pending)
+                pending = ""
+            },
+        }
+    }
+    let restored = true
+    std.sys.Tty.restore(tty, mode) catch { std.sys.IoError { .. } => restored = false }
+    let _ = restored
+    std.sys.Fs.close_quiet(move tty)
+    code
+}
+
+fn run_pending_raw(mut it: Interp, src: str) needs { std.sys.Stdio } {
+    run_source(mut it, src) catch { e => {
+        if it.out.len() > 0 {
+            out(it.out.replace("\n", "\r\n"))
+        }
+        out(format_error("<repl>", src, e).replace("\n", "\r\n"))
+        it.out = ""
+        return
+    } }
+    if it.out.len() > 0 { out(it.out.replace("\n", "\r\n")) }
+    it.out = ""
+}

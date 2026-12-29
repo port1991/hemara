@@ -1,0 +1,6 @@
+Package {
+    name: "hemara"
+    version: "0.1.0"
+    entry: "hemara.main"
+    ffi: Ffi {}
+}

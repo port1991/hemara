@@ -1,0 +1,12 @@
+// Command-line arguments and standard input.
+// Run: hemara examples/greet.hem Ada
+let who = "world"
+if len(args) > 1 { who = args[1] }
+print("Hello, " + who + "!")
+
+let name = input("Your name: ")
+if name == nil or name == "" {
+  print("No name given.")
+} else {
+  print(upper(name) + " has " + str(len(name)) + " letters.")
+}

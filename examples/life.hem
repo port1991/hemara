@@ -1,0 +1,65 @@
+// Conway's Game of Life on a small grid, drawn with # and .
+let W = 22
+let H = 10
+
+fn make_grid() {
+  let g = []
+  for y in range(H) {
+    let row = []
+    for x in range(W) { push(row, 0) }
+    push(g, row)
+  }
+  return g
+}
+
+fn set(g, x, y) { g[y][x] = 1 }
+
+fn step(g) {
+  let n = make_grid()
+  for y in range(H) {
+    for x in range(W) {
+      let count = 0
+      for dy in range(-1, 2) {
+        for dx in range(-1, 2) {
+          if dx != 0 or dy != 0 {
+            let nx = (x + dx + W) % W
+            let ny = (y + dy + H) % H
+            count += g[ny][nx]
+          }
+        }
+      }
+      n[y][x] = 0
+      if g[y][x] == 1 and (count == 2 or count == 3) { n[y][x] = 1 }
+      if g[y][x] == 0 and count == 3 { n[y][x] = 1 }
+    }
+  }
+  return n
+}
+
+fn show(g, gen) {
+  print("generation " + gen)
+  for row in g {
+    let line = ""
+    for c in row {
+      if c == 1 { line += "#" } else { line += "." }
+    }
+    print(line)
+  }
+}
+
+let g = make_grid()
+// glider
+set(g, 1, 0)
+set(g, 2, 1)
+set(g, 0, 2)
+set(g, 1, 2)
+set(g, 2, 2)
+// blinker
+set(g, 12, 5)
+set(g, 13, 5)
+set(g, 14, 5)
+
+for gen in range(6) {
+  show(g, gen)
+  g = step(g)
+}

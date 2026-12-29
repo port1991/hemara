@@ -1,0 +1,198 @@
+namespace hemara
+
+/// A lexical error or any later error, with 1-based line and column.
+@derive(Copy, Eq)
+pub struct Pos {
+    pub line: u64
+    pub col: u64
+}
+
+@derive(Eq)
+pub struct LangError {
+    pub kind: str
+    pub msg: str
+    pub line: u64
+    pub col: u64
+    pub len: u64
+}
+
+pub fn err(msg: str, line: u64, col: u64, len: u64) -> LangError {
+    LangError { kind: "error", msg: msg.clone(), line: line, col: col, len: if len == 0 { 1 } else { len } }
+}
+
+@derive(Eq)
+pub enum Tok {
+    Num(f64)
+    Str(str)
+    Ident(str)
+    Kw(str)
+    Sym(str)
+    Newline
+    Eof
+}
+
+@derive(Eq)
+pub struct Token {
+    pub tok: Tok
+    pub line: u64
+    pub col: u64
+    pub len: u64
+}
+
+pub fn is_keyword(s: str) -> bool {
+    s == "let" || s == "fn" || s == "if" || s == "else" || s == "while" || s == "for" || s == "in" || s == "return" || s == "true" || s == "false" || s == "nil" || s == "and" || s == "or" || s == "not" || s == "break" || s == "continue"
+}
+
+fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+fn is_alpha(b: u8) -> bool { (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 }
+
+fn two_char_sym(a: u8, b: u8) -> bool {
+    (a == 61 && b == 61) || (a == 33 && b == 61) || (a == 60 && b == 61) || (a == 62 && b == 61) || (a == 43 && b == 61) || (a == 45 && b == 61) || (a == 42 && b == 61) || (a == 47 && b == 61)
+}
+
+fn one_char_sym(a: u8) -> bool {
+    a == 40 || a == 41 || a == 91 || a == 93 || a == 123 || a == 125 || a == 44 || a == 58 || a == 46 || a == 43 || a == 45 || a == 42 || a == 47 || a == 37 || a == 61 || a == 60 || a == 62 || a == 59 || a == 33
+}
+
+fn drop_last(mut out: Vec<Token>) {
+    let _ = out.pop() catch { std.NotFound { .. } => Token { tok: Tok.Eof, line: 0, col: 0, len: 0 } }
+}
+
+/// Splits source text into tokens. Newlines become tokens (statement ends), except
+/// inside () and [] where they are ignored.
+pub fn lex(src: str) -> Vec<Token> fails { LangError } {
+    let out: Vec<Token> = []
+    let i = 0u64
+    let line = 1u64
+    let col = 1u64
+    let n = src.len()
+    let depth = 0u64
+    while i < n {
+        let b = std.text.byte(src, i)
+        if b == 32 || b == 9 || b == 13 {
+            i += 1
+            col += 1
+        } else if b == 10 {
+            if depth == 0 {
+                if out.len() > 0 && !(out[out.len() - 1].tok is Tok.Newline) {
+                    out.push(Token { tok: Tok.Newline, line: line, col: col, len: 1 })
+                }
+            }
+            i += 1
+            line += 1
+            col = 1
+        } else if b == 47 && i + 1 < n && std.text.byte(src, i + 1) == 47 {
+            while i < n && std.text.byte(src, i) != 10 {
+                i += 1
+                col += 1
+            }
+        } else if is_digit(b) || (b == 46 && i + 1 < n && is_digit(std.text.byte(src, i + 1))) {
+            let start = i
+            let scol = col
+            while i < n && is_digit(std.text.byte(src, i)) {
+                i += 1
+                col += 1
+            }
+            if i < n && std.text.byte(src, i) == 46 && !(i + 1 < n && std.text.byte(src, i + 1) == 46) {
+                i += 1
+                col += 1
+                while i < n && is_digit(std.text.byte(src, i)) {
+                    i += 1
+                    col += 1
+                }
+            }
+            if i < n && (std.text.byte(src, i) == 101 || std.text.byte(src, i) == 69) {
+                let save_i = i
+                let save_c = col
+                i += 1
+                col += 1
+                if i < n && (std.text.byte(src, i) == 43 || std.text.byte(src, i) == 45) {
+                    i += 1
+                    col += 1
+                }
+                if i < n && is_digit(std.text.byte(src, i)) {
+                    while i < n && is_digit(std.text.byte(src, i)) {
+                        i += 1
+                        col += 1
+                    }
+                } else {
+                    i = save_i
+                    col = save_c
+                }
+            }
+            let text = src[start..i]
+            let v = std.num.parse_f64(text) catch { _ => fail err("invalid number", line, scol, i - start) }
+            out.push(Token { tok: Tok.Num(v), line: line, col: scol, len: i - start })
+        } else if is_alpha(b) {
+            let start = i
+            let scol = col
+            while i < n && (is_alpha(std.text.byte(src, i)) || is_digit(std.text.byte(src, i))) {
+                i += 1
+                col += 1
+            }
+            let text = src[start..i].clone()
+            let t = if is_keyword(text) { Tok.Kw(text) } else { Tok.Ident(text) }
+            out.push(Token { tok: t, line: line, col: scol, len: i - start })
+        } else if b == 34 {
+            let scol = col
+            let sline = line
+            i += 1
+            col += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = std.text.byte(src, i)
+                if c == 34 {
+                    closed = true
+                    i += 1
+                    col += 1
+                    break
+                }
+                if c == 10 { fail err("unterminated string", sline, scol, 1) }
+                if c == 92 {
+                    if i + 1 >= n { fail err("unterminated string", sline, scol, 1) }
+                    let e = std.text.byte(src, i + 1)
+                    if e == 110 { buf.push_byte(10) }
+                    else if e == 116 { buf.push_byte(9) }
+                    else if e == 114 { buf.push_byte(13) }
+                    else if e == 92 { buf.push_byte(92) }
+                    else if e == 34 { buf.push_byte(34) }
+                    else if e == 48 { buf.push_byte(0) }
+                    else { fail err("unknown escape sequence", line, col, 2) }
+                    i += 2
+                    col += 2
+                } else {
+                    buf.push_byte(c)
+                    i += 1
+                    col += 1
+                }
+            }
+            if !closed { fail err("unterminated string", sline, scol, 1) }
+            let s = buf.to_str() catch { _ => fail err("string is not valid UTF-8", sline, scol, 1) }
+            out.push(Token { tok: Tok.Str(s), line: sline, col: scol, len: col - scol })
+        } else if i + 1 < n && two_char_sym(b, std.text.byte(src, i + 1)) {
+            out.push(Token { tok: Tok.Sym(src[i..i + 2].clone()), line: line, col: col, len: 2 })
+            i += 2
+            col += 2
+        } else if one_char_sym(b) {
+            if b == 40 || b == 91 { depth += 1 }
+            if b == 41 || b == 93 {
+                if depth > 0 { depth -= 1 }
+            }
+            if b == 59 {
+                if depth == 0 && out.len() > 0 && !(out[out.len() - 1].tok is Tok.Newline) {
+                    out.push(Token { tok: Tok.Newline, line: line, col: col, len: 1 })
+                }
+            } else {
+                out.push(Token { tok: Tok.Sym(src[i..i + 1].clone()), line: line, col: col, len: 1 })
+            }
+            i += 1
+            col += 1
+        } else {
+            fail err("unexpected character", line, col, 1)
+        }
+    }
+    if out.len() > 0 && out[out.len() - 1].tok is Tok.Newline { drop_last(mut out) }
+    out.push(Token { tok: Tok.Eof, line: line, col: col, len: 1 })
+    out
+}

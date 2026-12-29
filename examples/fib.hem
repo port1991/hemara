@@ -1,0 +1,22 @@
+// Fibonacci, recursively and iteratively
+fn fib(n) {
+  if n < 2 { return n }
+  return fib(n - 1) + fib(n - 2)
+}
+
+fn fib_iter(n) {
+  let a = 0
+  let b = 1
+  for _ in range(n) {
+    let t = a + b
+    a = b
+    b = t
+  }
+  return a
+}
+
+let row = []
+for i in range(15) { push(row, fib(i)) }
+print("fib(0..14):", join(row, " "))
+print("fib(25) =", fib(25))
+print("fib_iter(50) =", fib_iter(50))

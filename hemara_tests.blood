@@ -1,0 +1,266 @@
+namespace hemara
+
+fn output(src: str) -> str needs { std.sys.Stdio } fails { LangError } {
+    let it = new_interp()
+    run_source(mut it, src)?
+    it.out.clone()
+}
+
+fn error_of(src: str) -> str needs { std.sys.Stdio } {
+    let it = new_interp()
+    run_source(mut it, src) catch { e => return "${e.line}:${e.col}: ${e.msg}" }
+    ""
+}
+
+test "arithmetic and precedence" {
+    provide { std.sys.Host } {
+    assert output("print(1 + 2 * 3, (1 + 2) * 3, 7 / 2, 2 * 3 % 4)")? == "7 9 3.5 2\n"
+    assert output("print(-7 % 3, 7 % -3, -2 * -3)")? == "2 -2 6\n"
+    assert output("print(1e3, .5, 2.5e-1)")? == "1000 0.5 0.25\n"
+    }
+}
+
+test "comparisons and logic" {
+    provide { std.sys.Host } {
+    assert output("print(1 < 2, 2 <= 2, 3 > 4, \"a\" < \"b\", 1 == 1.0, nil == false)")? == "true true false true true false\n"
+    assert output("print(false or \"yes\", true and 0, not nil, !true, 1 != 2)")? == "yes 0 true false true\n"
+    }
+}
+
+test "strings" {
+    provide { std.sys.Host } {
+    assert output("print(len(\"héllo\"), \"ab\" + \"cd\", \"x\" * 3, \"Hello\"[1], upper(\"aB\"), lower(\"aB\"))")? == "5 abcd xxx e AB ab\n"
+    assert output("print(split(\"a,b,,c\", \",\"), join([1, \"x\", nil], \"-\"), slice(\"hello\", 1, 3), reverse(\"abc\"))")? == "[\"a\", \"b\", \"\", \"c\"] 1-x-nil el cba\n"
+    assert output("let s = \"tab\\there\"\nprint(s)")? == "tab\there\n"
+    }
+}
+
+test "variables and assignment" {
+    provide { std.sys.Host } {
+    assert output("let x = 1\nx = 2\nx += 3\nx *= 2\nprint(x)")? == "10\n"
+    let e = error_of("y = 1")
+    assert e == "1:1: undefined variable 'y' (use 'let y = ...' to create it)"
+    assert error_of("print(zzz)") == "1:7: undefined variable 'zzz'"
+    }
+}
+
+test "if else if else" {
+    provide { std.sys.Host } {
+    let src = "fn sign(n) {\n  if n > 0 { return \"pos\" }\n  else if n < 0 { return \"neg\" }\n  else { return \"zero\" }\n}\nprint(sign(3), sign(-1), sign(0))"
+    assert output(src)? == "pos neg zero\n"
+    }
+}
+
+test "while break continue" {
+    provide { std.sys.Host } {
+    let src = "let i = 0\nlet s = 0\nwhile true {\n  i += 1\n  if i % 2 == 0 { continue }\n  if i > 9 { break }\n  s += i\n}\nprint(s)"
+    assert output(src)? == "25\n"
+    }
+}
+
+test "for loops" {
+    provide { std.sys.Host } {
+    assert output("let s = 0\nfor i in range(5) { s += i }\nfor c in \"abc\" { s = str(s) + c }\nfor k in {b: 1, a: 2} { s = str(s) + k }\nprint(s)")? == "10abcba\n"
+    assert output("let n = 0\nfor i in range(10) {\n  if i == 3 { break }\n  n += 1\n}\nprint(n)")? == "3\n"
+    }
+}
+
+test "functions and recursion" {
+    provide { std.sys.Host } {
+    let src = "fn fib(n) {\n  if n < 2 { return n }\n  return fib(n - 1) + fib(n - 2)\n}\nprint(fib(15))\nfn nothing() { }\nprint(nothing())"
+    assert output(src)? == "610\nnil\n"
+    }
+}
+
+test "closures capture outer variables" {
+    provide { std.sys.Host } {
+    let src = "fn counter() {\n  let n = 0\n  return fn() {\n    n += 1\n    return n\n  }\n}\nlet c = counter()\nlet d = counter()\nprint(c(), c(), d(), c())"
+    assert output(src)? == "1 2 1 3\n"
+    let src2 = "fn adder(x) { return fn(y) { return x + y } }\nlet a = adder(10)\nprint(a(5))"
+    assert output(src2)? == "15\n"
+    }
+}
+
+test "functions are values" {
+    provide { std.sys.Host } {
+    let src = "fn apply(f, v) { return f(v) }\nlet double = fn(x) { return x * 2 }\nprint(apply(double, 21))\nlet ops = [double, fn(x) { return x + 1 }]\nprint(ops[0](4), ops[1](4))"
+    assert output(src)? == "42\n8 5\n"
+    }
+}
+
+test "lists" {
+    provide { std.sys.Host } {
+    let src = "let xs = [3, 1, 2]\npush(xs, 0)\nprint(xs, len(xs), xs[-1])\nxs[0] = 9\nprint(xs)\nprint(sort(xs))\nprint(reverse(xs))
+print(pop(xs), xs)\ninsert(xs, 1, 7)\nprint(xs, slice(xs, 1, 3), has(xs, 7))\nprint([1, 2] + [3])"
+    assert output(src)? == "[3, 1, 2, 0] 4 0\n[9, 1, 2, 0]\n[0, 1, 2, 9]\n[9, 2, 1, 0]\n0 [9, 2, 1]\n[9, 7, 2, 1] [7, 2] true\n[1, 2, 3]\n"
+    }
+}
+
+test "lists are shared references" {
+    provide { std.sys.Host } {
+    assert output("let a = [1]\nlet b = a\npush(b, 2)\nprint(a)")? == "[1, 2]\n"
+    assert output("print([1, [2, 3]] == [1, [2, 3]], [1] == [2])")? == "true false\n"
+    }
+}
+
+test "maps" {
+    provide { std.sys.Host } {
+    let src = "let m = {name: \"drop\", \"n\": 1}\nm.x = [1]\nm[\"n\"] += 4\nprint(m, m.name, m[\"missing\"], len(m))\nprint(keys(m), values(m), has(m, \"x\"))\nprint(remove(m, \"x\"), m)"
+    assert output(src)? == "{\"name\": \"drop\", \"n\": 5, \"x\": [1]} drop nil 3\n[\"name\", \"n\", \"x\"] [\"drop\", 5, [1]] true\n[1] {\"name\": \"drop\", \"n\": 5}\n"
+    }
+}
+
+test "nested data" {
+    provide { std.sys.Host } {
+    let src = "let users = [{name: \"a\", tags: [1]}, {name: \"b\", tags: []}]\npush(users[1].tags, 9)\nprint(users[1].tags[0], users[0].name)"
+    assert output(src)? == "9 a\n"
+    }
+}
+
+test "builtins" {
+    provide { std.sys.Host } {
+    assert output("print(type(1), type(\"a\"), type([]), type({}), type(nil), type(print))")? == "number string list map nil function\n"
+    assert output("print(int(\"42\"), num(\"2.5\"), str(12), abs(-3), floor(2.7), ceil(2.1), round(2.5), sqrt(16), pow(2, 10))")? == "42 2.5 12 3 2 3 3 4 1024\n"
+    assert output("print(min(3, 1, 2), max([4, 9, 2]), range(2, 9, 3), range(3, 0, -1), ord(\"A\"), chr(98))")? == "1 9 [2, 5, 8] [3, 2, 1] 65 b\n"
+    assert output("print(clock() >= 0)")? == "true\n"
+    }
+}
+
+test "syntax errors carry line and column" {
+    provide { std.sys.Host } {
+    assert error_of("let x = 1\nlet y = (2 +") == "2:13: expected an expression, found end of input"
+    let e = error_of("print(1) print(2)")
+    assert e.starts_with("1:10: expected end of line")
+    let u = error_of("let a = \"abc")
+    assert u == "1:9: unterminated string"
+    let c = error_of("print(@)")
+    assert c == "1:7: unexpected character"
+    }
+}
+
+test "runtime errors carry line and column" {
+    provide { std.sys.Host } {
+    assert error_of("let a = 1\nprint(\n  1 / 0)") == "3:5: division by zero"
+    assert error_of("let xs = [1]\nprint(xs[3])") == "2:9: index 3 out of range for length 1"
+    assert error_of("print(1 + nil)") == "1:9: unsupported operand types for '+': number and nil"
+    assert error_of("let f = 3\nf()") == "2:2: number is not callable"
+    assert error_of("fn g(a) { return a }\ng(1, 2)") == "2:2: g takes 1 argument(s), got 2"
+    assert error_of("assert(1 == 2, \"math\")") == "1:7: assertion failed: math"
+    }
+}
+
+test "call depth is limited" {
+    provide { std.sys.Host } {
+    let e = error_of("fn r() { return r() }\nr()")
+    assert e.contains("maximum call depth")
+    }
+}
+
+test "formatted error shows source and caret" {
+    provide { std.sys.Host } {
+    let it = new_interp()
+    let src = "let a = 1\nprint(b)"
+    let msg = ""
+    run_source(mut it, src) catch { e => msg = format_error("t.hem", src, e) }
+    assert msg == "t.hem:2:7: error: undefined variable 'b'\n  |\n2 | print(b)\n  |       ^\n"
+    }
+}
+
+test "lexer handles comments and semicolons" {
+    provide { std.sys.Host } {
+    assert output("// comment\nprint(1); print(2) // tail\n\nprint(3)")? == "1\n2\n3\n"
+    }
+}
+
+test "incomplete detection for the REPL" {
+    provide { std.sys.Host } {
+    assert is_incomplete("fn f() {")
+    assert is_incomplete("print([1,")
+    assert !is_incomplete("print(1)")
+    assert !is_incomplete("if x { }")
+    }
+}
+
+test "example programs run" {
+    provide { std.sys.Host } {
+    let fz = output("for i in range(1, 16) {\n  if i % 15 == 0 { print(\"FizzBuzz\") } else if i % 3 == 0 { print(\"Fizz\") } else if i % 5 == 0 { print(\"Buzz\") } else { print(i) }\n}")?
+    assert fz == "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz\n"
+    }
+}
+
+test "break and continue outside loops report a position" {
+    provide { std.sys.Host } {
+    assert error_of("let a = 1\nbreak") == "2:1: 'break' outside a loop"
+    assert error_of("continue") == "1:1: 'continue' outside a loop"
+    assert error_of("fn f() { break }\nf()") == "1:10: 'break' outside a loop"
+    assert error_of("while true { break }\ncontinue") == "2:1: 'continue' outside a loop"
+    }
+}
+
+test "return outside a function is an error" {
+    provide { std.sys.Host } {
+    assert error_of("let a = 1\nreturn 2") == "2:1: 'return' outside a function"
+    assert output("fn f() { return 4 }\nprint(f())")? == "4\n"
+    }
+}
+
+test "break inside a function only leaves the function's own loop" {
+    provide { std.sys.Host } {
+    let src = "fn first_even(xs) {\n  for x in xs {\n    if x % 2 == 0 { return x }\n  }\n  return nil\n}\nlet n = 0\nfor i in range(3) {\n  n += first_even([1, 4])\n}\nprint(n)"
+    assert output(src)? == "12\n"
+    let src2 = "fn count_to_break() {\n  let n = 0\n  while true {\n    n += 1\n    if n == 3 { break }\n  }\n  return n\n}\nprint(count_to_break())"
+    assert output(src2)? == "3\n"
+    }
+}
+
+test "errors after deep recursion do not leak call depth" {
+    provide { std.sys.Host } {
+    let it = new_interp()
+    run_source(mut it, "fn r() { return r() }\nr()") catch { e => assert e.msg.contains("maximum call depth") }
+    it.out = ""
+    run_source(mut it, "fn f(n) { if n == 0 { return 0 }\n return 1 + f(n - 1) }\nprint(f(100))")?
+    assert it.out == "100\n"
+    }
+}
+
+test "iteration and map key errors report a position" {
+    provide { std.sys.Host } {
+    assert error_of("let a = 1\nfor k in 5 { print(k) }") == "2:1: cannot iterate over a number"
+    assert error_of("let m = {}\nm[[1]] = 2") == "2:2: map keys must be strings or numbers, got list"
+    assert error_of("print({[1]: 2})") == "1:7: map keys must be strings or numbers, got list"
+    }
+}
+
+test "duplicate parameters are rejected" {
+    provide { std.sys.Host } {
+    assert error_of("fn f(a, a) { return a }") == "1:9: duplicate parameter 'a'"
+    }
+}
+
+test "script arguments are visible as args" {
+    provide { std.sys.Host } {
+    let it = new_interp()
+    assert output("print(args)")? == "[]\n"
+    set_args(mut it, ["script.hem", "one", "two"])
+    run_source(mut it, "print(args, len(args), args[2])")?
+    assert it.out == "[\"script.hem\", \"one\", \"two\"] 3 two\n"
+    }
+}
+
+test "input returns nil at end of input" {
+    provide { std.sys.Host } {
+    // blood test runs with empty standard input
+    assert output("print(input(), input())")? == "nil nil\n"
+    }
+}
+
+test "example scripts produce their documented output" {
+    provide { std.sys.Host } {
+    let wf = std.sys.Fs.read_text("examples/wordfreq.hem")?
+    assert output(wf)? == "words: 18 unique: 11\nthe: 4\nquick: 3\ndog: 2\nfox: 2\nand: 1\n"
+    let fb = std.sys.Fs.read_text("examples/fib.hem")?
+    assert output(fb)? == "fib(0..14): 0 1 1 2 3 5 8 13 21 34 55 89 144 233 377\nfib(25) = 75025\nfib_iter(50) = 12586269025\n"
+    let cl = std.sys.Fs.read_text("examples/closures.hem")?
+    assert output(cl)? == "11 12 13\n42\n[1, 4, 9, 16]\n"
+    }
+}

@@ -1,0 +1,24 @@
+// Closures capture their defining scope by reference
+fn make_counter(start) {
+  let n = start
+  return fn() {
+    n += 1
+    return n
+  }
+}
+
+fn adder(x) {
+  return fn(y) { return x + y }
+}
+
+let c = make_counter(10)
+print(c(), c(), c())
+let add5 = adder(5)
+print(add5(37))
+
+fn map(xs, f) {
+  let out = []
+  for x in xs { push(out, f(x)) }
+  return out
+}
+print(map([1, 2, 3, 4], fn(v) { return v * v }))

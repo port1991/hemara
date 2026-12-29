@@ -1,0 +1,45 @@
+// Word frequency: count words in a text, ignoring case and punctuation.
+let text = "The quick brown fox jumps over the lazy dog.\nThe dog barks, and the fox runs. Quick, quick!"
+
+fn clean(word) {
+  let out = ""
+  for c in lower(word) {
+    if c >= "a" and c <= "z" { out += c }
+  }
+  return out
+}
+
+let counts = {}
+let total = 0
+for raw in split(text, " ") {
+  for piece in split(raw, "\n") {
+    let w = clean(piece)
+    if w == "" { continue }
+    total += 1
+    if has(counts, w) { counts[w] += 1 } else { counts[w] = 1 }
+  }
+}
+
+let words = keys(counts)
+sort(words)
+
+// Rank by count (highest first); ties keep alphabetical order because
+// the names were sorted first and the search keeps the first best match.
+let ranked = []
+let left = len(words)
+while left > 0 {
+  let best = ""
+  for w in words {
+    if !has(ranked, w) and (best == "" or counts[w] > counts[best]) { best = w }
+  }
+  push(ranked, best)
+  left -= 1
+}
+
+print("words:", total, "unique:", len(words))
+let shown = 0
+for w in ranked {
+  if shown == 5 { break }
+  print(w + ": " + str(counts[w]))
+  shown += 1
+}

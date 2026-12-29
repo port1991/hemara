@@ -1,0 +1,469 @@
+namespace hemara
+
+pub enum Expr {
+    Num(f64)
+    Str(str)
+    Bool(bool)
+    Nil
+    Var { name: str, line: u64, col: u64 }
+    List(Vec<Expr>)
+    MapLit { entries: Vec<MapEntry>, line: u64, col: u64 }
+    Unary { op: str, e: Expr, line: u64, col: u64 }
+    Binary { op: str, l: Expr, r: Expr, line: u64, col: u64 }
+    Logic { op: str, l: Expr, r: Expr }
+    Call { callee: Expr, args: Vec<Expr>, line: u64, col: u64 }
+    Index { obj: Expr, idx: Expr, line: u64, col: u64 }
+    Func { name: str, params: Vec<str>, body: Vec<Stmt>, line: u64, col: u64 }
+}
+
+pub struct MapEntry {
+    pub key: Expr
+    pub value: Expr
+}
+
+pub enum Stmt {
+    Let { name: str, value: Expr, line: u64, col: u64 }
+    Assign { target: Expr, value: Expr, line: u64, col: u64 }
+    ExprStmt(Expr)
+    If { branches: Vec<Branch>, otherwise: Vec<Stmt> }
+    While { cond: Expr, body: Vec<Stmt> }
+    For { name: str, iter: Expr, body: Vec<Stmt>, line: u64, col: u64 }
+    Return { value: Option<Expr>, line: u64, col: u64 }
+    Break { line: u64, col: u64 }
+    Continue { line: u64, col: u64 }
+    Block(Vec<Stmt>)
+}
+
+pub struct Branch {
+    pub cond: Expr
+    pub body: Vec<Stmt>
+}
+
+pub struct Parser {
+    pub toks: Vec<Token>
+    pub pos: u64
+}
+
+fn cur(p: Parser) -> Token { p.toks[p.pos].clone() }
+
+fn peek_tok(p: Parser, k: u64) -> Tok {
+    let i = p.pos + k
+    if i < p.toks.len() { p.toks[i].tok.clone() } else { Tok.Eof }
+}
+
+fn advance(mut p: Parser) -> Token {
+    let t = p.toks[p.pos].clone()
+    if p.pos + 1 < p.toks.len() { p.pos += 1 }
+    t
+}
+
+fn is_sym(t: Tok, s: str) -> bool { t is Tok.Sym(x) && x == s }
+fn is_kw(t: Tok, s: str) -> bool { t is Tok.Kw(x) && x == s }
+
+fn describe(t: Tok) -> str {
+    match t {
+        Tok.Num(_) => "a number",
+        Tok.Str(_) => "a string",
+        Tok.Ident(s) => "identifier '${s}'",
+        Tok.Kw(s) => "'${s}'",
+        Tok.Sym(s) => "'${s}'",
+        Tok.Newline => "end of line",
+        Tok.Eof => "end of input",
+    }
+}
+
+fn unexpected(p: Parser, want: str) -> LangError {
+    let t = cur(p)
+    err("expected ${want}, found ${describe(t.tok)}", t.line, t.col, t.len)
+}
+
+fn skip_newlines(mut p: Parser) {
+    while cur(p).tok is Tok.Newline { let _ = advance(mut p) }
+}
+
+fn accept_sym(mut p: Parser, s: str) -> bool {
+    if is_sym(cur(p).tok, s) {
+        let _ = advance(mut p)
+        true
+    } else { false }
+}
+
+fn expect_sym(mut p: Parser, s: str) -> () fails { LangError } {
+    if !accept_sym(mut p, s) { fail unexpected(p, "'${s}'") }
+}
+
+// ---------- expressions ----------
+
+fn parse_primary(mut p: Parser) -> Expr fails { LangError } {
+    let t = cur(p)
+    match t.tok {
+        Tok.Num(n) => {
+            let _ = advance(mut p)
+            Expr.Num(n)
+        },
+        Tok.Str(s) => {
+            let _ = advance(mut p)
+            Expr.Str(s.clone())
+        },
+        Tok.Kw(k) if k == "true" => {
+            let _ = advance(mut p)
+            Expr.Bool(true)
+        },
+        Tok.Kw(k) if k == "false" => {
+            let _ = advance(mut p)
+            Expr.Bool(false)
+        },
+        Tok.Kw(k) if k == "nil" => {
+            let _ = advance(mut p)
+            Expr.Nil
+        },
+        Tok.Kw(k) if k == "fn" => {
+            let _ = advance(mut p)
+            parse_func_literal(mut p, "", t.line, t.col)?
+        },
+        Tok.Ident(name) => {
+            let _ = advance(mut p)
+            Expr.Var { name: name.clone(), line: t.line, col: t.col }
+        },
+        Tok.Sym(s) if s == "(" => {
+            let _ = advance(mut p)
+            let e = parse_expr(mut p)?
+            expect_sym(mut p, ")")?
+            e
+        },
+        Tok.Sym(s) if s == "[" => {
+            let _ = advance(mut p)
+            let items: Vec<Expr> = []
+            skip_newlines(mut p)
+            if !is_sym(cur(p).tok, "]") {
+                loop {
+                    items.push(parse_expr(mut p)?)
+                    skip_newlines(mut p)
+                    if !accept_sym(mut p, ",") { break }
+                    skip_newlines(mut p)
+                    if is_sym(cur(p).tok, "]") { break }
+                }
+            }
+            expect_sym(mut p, "]")?
+            Expr.List(items)
+        },
+        Tok.Sym(s) if s == "{" => {
+            let _ = advance(mut p)
+            let entries: Vec<MapEntry> = []
+            skip_newlines(mut p)
+            if !is_sym(cur(p).tok, "}") {
+                loop {
+                    skip_newlines(mut p)
+                    let kt = cur(p)
+                    let key = if kt.tok is Tok.Ident(kname) && is_sym(peek_tok(p, 1), ":") {
+                        let _ = advance(mut p)
+                        Expr.Str(kname.clone())
+                    } else {
+                        parse_expr(mut p)?
+                    }
+                    skip_newlines(mut p)
+                    expect_sym(mut p, ":")?
+                    skip_newlines(mut p)
+                    let value = parse_expr(mut p)?
+                    entries.push(MapEntry { key: key, value: value })
+                    skip_newlines(mut p)
+                    if !accept_sym(mut p, ",") { break }
+                    skip_newlines(mut p)
+                    if is_sym(cur(p).tok, "}") { break }
+                }
+            }
+            skip_newlines(mut p)
+            expect_sym(mut p, "}")?
+            Expr.MapLit { entries: entries, line: t.line, col: t.col }
+        },
+        _ => fail unexpected(p, "an expression"),
+    }
+}
+
+fn parse_postfix(mut p: Parser) -> Expr fails { LangError } {
+    let e = parse_primary(mut p)?
+    loop {
+        let t = cur(p)
+        if is_sym(t.tok, "(") {
+            let _ = advance(mut p)
+            let args: Vec<Expr> = []
+            skip_newlines(mut p)
+            if !is_sym(cur(p).tok, ")") {
+                loop {
+                    args.push(parse_expr(mut p)?)
+                    skip_newlines(mut p)
+                    if !accept_sym(mut p, ",") { break }
+                    skip_newlines(mut p)
+                    if is_sym(cur(p).tok, ")") { break }
+                }
+            }
+            expect_sym(mut p, ")")?
+            e = Expr.Call { callee: e, args: args, line: t.line, col: t.col }
+        } else if is_sym(t.tok, "[") {
+            let _ = advance(mut p)
+            let idx = parse_expr(mut p)?
+            expect_sym(mut p, "]")?
+            e = Expr.Index { obj: e, idx: idx, line: t.line, col: t.col }
+        } else if is_sym(t.tok, ".") {
+            let _ = advance(mut p)
+            let m = cur(p)
+            if m.tok is Tok.Ident(name) {
+                let _ = advance(mut p)
+                // a.b is sugar for a["b"]
+                e = Expr.Index { obj: e, idx: Expr.Str(name), line: m.line, col: m.col }
+            } else {
+                fail unexpected(p, "a field name after '.'")
+            }
+        } else {
+            break e
+        }
+    }
+}
+
+fn parse_unary(mut p: Parser) -> Expr fails { LangError } {
+    let t = cur(p)
+    if is_sym(t.tok, "-") || is_sym(t.tok, "!") || is_kw(t.tok, "not") {
+        let _ = advance(mut p)
+        let op = if is_sym(t.tok, "-") { "-" } else { "not" }
+        let e = parse_unary(mut p)?
+        Expr.Unary { op: op, e: e, line: t.line, col: t.col }
+    } else {
+        parse_postfix(mut p)?
+    }
+}
+
+fn bin_level(mut p: Parser, level: u64) -> Expr fails { LangError } {
+    if level == 0 { return parse_unary(mut p)? }
+    let e = bin_level(mut p, level - 1)?
+    loop {
+        let t = cur(p)
+        let op = match_op(t.tok, level)
+        if op == "" { break e }
+        let _ = advance(mut p)
+        let r = bin_level(mut p, level - 1)?
+        if level == 5 || level == 6 {
+            e = Expr.Logic { op: op, l: e, r: r }
+        } else {
+            e = Expr.Binary { op: op, l: e, r: r, line: t.line, col: t.col }
+        }
+    }
+}
+
+fn match_op(t: Tok, level: u64) -> str {
+    if level == 1 {
+        if is_sym(t, "*") { return "*" }
+        if is_sym(t, "/") { return "/" }
+        if is_sym(t, "%") { return "%" }
+    } else if level == 2 {
+        if is_sym(t, "+") { return "+" }
+        if is_sym(t, "-") { return "-" }
+    } else if level == 3 {
+        if is_sym(t, "<") { return "<" }
+        if is_sym(t, "<=") { return "<=" }
+        if is_sym(t, ">") { return ">" }
+        if is_sym(t, ">=") { return ">=" }
+    } else if level == 4 {
+        if is_sym(t, "==") { return "==" }
+        if is_sym(t, "!=") { return "!=" }
+    } else if level == 5 {
+        if is_kw(t, "and") { return "and" }
+    } else if level == 6 {
+        if is_kw(t, "or") { return "or" }
+    }
+    ""
+}
+
+pub fn parse_expr(mut p: Parser) -> Expr fails { LangError } {
+    bin_level(mut p, 6)?
+}
+
+// ---------- statements ----------
+
+fn parse_block(mut p: Parser) -> Vec<Stmt> fails { LangError } {
+    expect_sym(mut p, "{")?
+    let body: Vec<Stmt> = []
+    loop {
+        skip_newlines(mut p)
+        if is_sym(cur(p).tok, "}") { break }
+        if cur(p).tok is Tok.Eof { fail unexpected(p, "'}'") }
+        body.push(parse_stmt(mut p)?)
+        let t = cur(p)
+        if !(t.tok is Tok.Newline) && !is_sym(t.tok, "}") && !(t.tok is Tok.Eof) {
+            fail unexpected(p, "end of line or '}'")
+        }
+    }
+    expect_sym(mut p, "}")?
+    body
+}
+
+fn parse_params(mut p: Parser) -> Vec<str> fails { LangError } {
+    expect_sym(mut p, "(")?
+    let ps: Vec<str> = []
+    if !is_sym(cur(p).tok, ")") {
+        loop {
+            let t = cur(p)
+            if t.tok is Tok.Ident(name) {
+                let _ = advance(mut p)
+                for q in ps {
+                    if q == name { fail err("duplicate parameter '${name}'", t.line, t.col, name.len()) }
+                }
+                ps.push(name)
+            } else {
+                fail unexpected(p, "a parameter name")
+            }
+            if !accept_sym(mut p, ",") { break }
+            if is_sym(cur(p).tok, ")") { break }
+        }
+    }
+    expect_sym(mut p, ")")?
+    ps
+}
+
+fn parse_func_literal(mut p: Parser, name: str, line: u64, col: u64) -> Expr fails { LangError } {
+    let params = parse_params(mut p)?
+    let body = parse_block(mut p)?
+    Expr.Func { name: name.clone(), params: params, body: body, line: line, col: col }
+}
+
+fn parse_if(mut p: Parser) -> Stmt fails { LangError } {
+    let branches: Vec<Branch> = []
+    let otherwise: Vec<Stmt> = []
+    let _ = advance(mut p)
+    let cond = parse_expr(mut p)?
+    let body = parse_block(mut p)?
+    branches.push(Branch { cond: cond, body: body })
+    loop {
+        // allow newline before else
+        let save = p.pos
+        skip_newlines(mut p)
+        if is_kw(cur(p).tok, "else") {
+            let _ = advance(mut p)
+            if is_kw(cur(p).tok, "if") {
+                let _ = advance(mut p)
+                let c2 = parse_expr(mut p)?
+                let b2 = parse_block(mut p)?
+                branches.push(Branch { cond: c2, body: b2 })
+            } else {
+                otherwise = parse_block(mut p)?
+                break
+            }
+        } else {
+            p.pos = save
+            break
+        }
+    }
+    Stmt.If { branches: branches, otherwise: otherwise }
+}
+
+pub fn parse_stmt(mut p: Parser) -> Stmt fails { LangError } {
+    let t = cur(p)
+    if is_kw(t.tok, "let") {
+        let _ = advance(mut p)
+        let n = cur(p)
+        if n.tok is Tok.Ident(name) {
+            let _ = advance(mut p)
+            expect_sym(mut p, "=")?
+            let value = parse_expr(mut p)?
+            Stmt.Let { name: name, value: value, line: n.line, col: n.col }
+        } else {
+            fail unexpected(p, "a variable name after 'let'")
+        }
+    } else if is_kw(t.tok, "fn") {
+        let _ = advance(mut p)
+        let n = cur(p)
+        if n.tok is Tok.Ident(name) {
+            let _ = advance(mut p)
+            let f = parse_func_literal(mut p, name, n.line, n.col)?
+            Stmt.Let { name: name, value: f, line: n.line, col: n.col }
+        } else {
+            fail unexpected(p, "a function name after 'fn'")
+        }
+    } else if is_kw(t.tok, "if") {
+        parse_if(mut p)?
+    } else if is_kw(t.tok, "while") {
+        let _ = advance(mut p)
+        let cond = parse_expr(mut p)?
+        let body = parse_block(mut p)?
+        Stmt.While { cond: cond, body: body }
+    } else if is_kw(t.tok, "for") {
+        let _ = advance(mut p)
+        let n = cur(p)
+        if n.tok is Tok.Ident(name) {
+            let _ = advance(mut p)
+            let k = cur(p)
+            if !is_kw(k.tok, "in") { fail unexpected(p, "'in'") }
+            let _ = advance(mut p)
+            let iter = parse_expr(mut p)?
+            let body = parse_block(mut p)?
+            Stmt.For { name: name, iter: iter, body: body, line: t.line, col: t.col }
+        } else {
+            fail unexpected(p, "a loop variable after 'for'")
+        }
+    } else if is_kw(t.tok, "return") {
+        let _ = advance(mut p)
+        let nx = cur(p)
+        if nx.tok is Tok.Newline || nx.tok is Tok.Eof || is_sym(nx.tok, "}") {
+            Stmt.Return { value: Option.None, line: t.line, col: t.col }
+        } else {
+            Stmt.Return { value: Option.Some(parse_expr(mut p)?), line: t.line, col: t.col }
+        }
+    } else if is_kw(t.tok, "break") {
+        let _ = advance(mut p)
+        Stmt.Break { line: t.line, col: t.col }
+    } else if is_kw(t.tok, "continue") {
+        let _ = advance(mut p)
+        Stmt.Continue { line: t.line, col: t.col }
+    } else if is_sym(t.tok, "{") {
+        Stmt.Block(parse_block(mut p)?)
+    } else {
+        let e = parse_expr(mut p)?
+        let nx = cur(p)
+        if is_sym(nx.tok, "=") || is_sym(nx.tok, "+=") || is_sym(nx.tok, "-=") || is_sym(nx.tok, "*=") || is_sym(nx.tok, "/=") {
+            if !(e is Expr.Var { .. }) && !(e is Expr.Index { .. }) {
+                fail err("invalid assignment target", t.line, t.col, t.len)
+            }
+            let _ = advance(mut p)
+            let rhs = parse_expr(mut p)?
+            if nx.tok is Tok.Sym(op) && op != "=" {
+                let bop = op[0..1].clone()
+                let combined = Expr.Binary { op: bop, l: e.clone(), r: rhs, line: nx.line, col: nx.col }
+                Stmt.Assign { target: e, value: combined, line: t.line, col: t.col }
+            } else {
+                Stmt.Assign { target: e, value: rhs, line: t.line, col: t.col }
+            }
+        } else {
+            Stmt.ExprStmt(e)
+        }
+    }
+}
+
+/// Parses a whole program.
+pub fn parse(src: str) -> Vec<Stmt> fails { LangError } {
+    let toks = lex(src)?
+    let p = Parser { toks: toks, pos: 0 }
+    let body: Vec<Stmt> = []
+    loop {
+        skip_newlines(mut p)
+        if cur(p).tok is Tok.Eof { break }
+        body.push(parse_stmt(mut p)?)
+        let t = cur(p)
+        if !(t.tok is Tok.Newline) && !(t.tok is Tok.Eof) {
+            fail unexpected(p, "end of line")
+        }
+    }
+    body
+}
+
+/// True when the source ends inside an open bracket or block, so the REPL should
+/// keep reading lines.
+pub fn is_incomplete(src: str) -> bool {
+    let toks = lex(src) catch { LangError { .. } => return false }
+    let depth = 0i64
+    for t in toks {
+        if t.tok is Tok.Sym(s) {
+            if s == "(" || s == "[" || s == "{" { depth += 1 }
+            if s == ")" || s == "]" || s == "}" { depth -= 1 }
+        }
+    }
+    depth > 0
+}

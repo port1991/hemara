@@ -1,0 +1,437 @@
+namespace hemara
+
+fn arity(name: str, args: Vec<Value>, n: u64, line: u64, col: u64) -> () fails { LangError } {
+    if args.len() != n { fail err("${name}() takes ${n} argument(s), got ${args.len()}", line, col, name.len()) }
+}
+
+fn want_num(name: str, v: Value, line: u64, col: u64) -> f64 fails { LangError } {
+    if v is Value.Num(n) { n } else { fail err("${name}() expects a number, got ${type_name(v)}", line, col, name.len()) }
+}
+
+fn want_str(name: str, v: Value, line: u64, col: u64) -> str fails { LangError } {
+    if v is Value.Str(s) { s.clone() } else { fail err("${name}() expects a string, got ${type_name(v)}", line, col, name.len()) }
+}
+
+fn want_list(name: str, v: Value, line: u64, col: u64) -> u64 fails { LangError } {
+    if v is Value.List(id) { id } else { fail err("${name}() expects a list, got ${type_name(v)}", line, col, name.len()) }
+}
+
+fn cmp_values(a: Value, b: Value) -> i64 {
+    match (a, b) {
+        (Value.Num(x), Value.Num(y)) => if x < y { -1 } else if x > y { 1 } else { 0 },
+        (Value.Str(x), Value.Str(y)) => if std.text.cmp(x, y) is .Less { -1 } else if std.text.cmp(x, y) is .Greater { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+pub fn call_native(mut it: Interp, name: str, args: Vec<Value>, line: u64, col: u64) -> Value needs { std.sys.Stdio } fails { LangError } {
+    if name == "print" {
+        let parts: Vec<str> = []
+        for a in args { parts.push(display(it, a)) }
+        it.out.push(std.text.join(parts, " "))
+        it.out.push("\n")
+        return Value.Nil
+    }
+    if name == "len" {
+        arity(name, args, 1, line, col)?
+        match args[0].clone() {
+            Value.Str(s) => return Value.Num(split_chars(s).len().to_f64()),
+            Value.List(id) => return Value.Num(it.lists[id].len().to_f64()),
+            Value.Map(id) => return Value.Num(it.maps[id].len().to_f64()),
+            Value.Nil => return Value.Num(0.0),
+            _ => fail err("len() expects a string, list or map, got ${type_name(args[0])}", line, col, 3),
+        }
+    }
+    if name == "push" {
+        arity(name, args, 2, line, col)?
+        let id = want_list(name, args[0].clone(), line, col)?
+        it.lists[id].push(args[1].clone())
+        return args[0].clone()
+    }
+    if name == "pop" {
+        if args.len() < 1 || args.len() > 2 { fail err("pop() takes 1 or 2 arguments, got ${args.len()}", line, col, 3) }
+        let id = want_list(name, args[0].clone(), line, col)?
+        let n = it.lists[id].len()
+        if n == 0 { fail err("pop() from an empty list", line, col, 3) }
+        let k = if args.len() == 2 { norm_index_pub(want_num(name, args[1].clone(), line, col)?, n, line, col)? } else { n - 1 }
+        let v = it.lists[id][k].clone()
+        // shift the tail down
+        let i = k
+        while i + 1 < it.lists[id].len() {
+            it.lists[id][i] = it.lists[id][i + 1].clone()
+            i += 1
+        }
+        let _ = it.lists[id].pop() catch { std.NotFound { .. } => Value.Nil }
+        return v
+    }
+    if name == "insert" {
+        arity(name, args, 3, line, col)?
+        let id = want_list(name, args[0].clone(), line, col)?
+        let n = it.lists[id].len()
+        let idx = want_num(name, args[1].clone(), line, col)?
+        let k = if idx == n.to_f64() { n } else { norm_index_pub(idx, n, line, col)? }
+        it.lists[id].push(Value.Nil)
+        let i = it.lists[id].len() - 1
+        while i > k {
+            it.lists[id][i] = it.lists[id][i - 1].clone()
+            i -= 1
+        }
+        it.lists[id][k] = args[2].clone()
+        return Value.Nil
+    }
+    if name == "str" {
+        arity(name, args, 1, line, col)?
+        return Value.Str(display(it, args[0].clone()))
+    }
+    if name == "num" {
+        arity(name, args, 1, line, col)?
+        match args[0].clone() {
+            Value.Num(n) => return Value.Num(n),
+            Value.Bool(b) => return Value.Num(if b { 1.0 } else { 0.0 }),
+            Value.Str(s) => {
+                let t = s.trim()
+                let v = std.num.parse_f64(t) catch { _ => fail err("cannot convert '${s}' to a number", line, col, 3) }
+                return Value.Num(v)
+            },
+            _ => fail err("cannot convert ${type_name(args[0])} to a number", line, col, 3),
+        }
+    }
+    if name == "int" {
+        arity(name, args, 1, line, col)?
+        let n = call_native(mut it, "num", args, line, col)?
+        if n is Value.Num(x) { return Value.Num(x.trunc()) }
+        return Value.Nil
+    }
+    if name == "type" {
+        arity(name, args, 1, line, col)?
+        return Value.Str(type_name(args[0].clone()))
+    }
+    if name == "keys" || name == "values" {
+        arity(name, args, 1, line, col)?
+        if args[0] is Value.Map(id) {
+            let vals: Vec<Value> = []
+            for k in it.maps[id].keys_view() {
+                if name == "keys" {
+                    vals.push(Value.Str(k.clone()))
+                } else {
+                    vals.push(it.maps[id].get(k.clone()) catch { std.NotFound { .. } => Value.Nil })
+                }
+            }
+            it.lists.push(vals)
+            return Value.List(it.lists.len() - 1)
+        }
+        fail err("${name}() expects a map, got ${type_name(args[0])}", line, col, name.len())
+    }
+    if name == "has" {
+        arity(name, args, 2, line, col)?
+        match args[0].clone() {
+            Value.Map(id) => {
+                let k = key_of(it, args[1].clone(), line, col)?
+                return Value.Bool(it.maps[id].contains(k))
+            },
+            Value.List(id) => {
+                let found = false
+                for x in it.lists[id] {
+                    if repr(it, x) == repr(it, args[1]) { found = true }
+                }
+                return Value.Bool(found)
+            },
+            Value.Str(s) => return Value.Bool(s.contains(want_str(name, args[1].clone(), line, col)?)),
+            _ => fail err("has() expects a map, list or string, got ${type_name(args[0])}", line, col, 3),
+        }
+    }
+    if name == "remove" {
+        arity(name, args, 2, line, col)?
+        if args[0] is Value.Map(id) {
+            let k = key_of(it, args[1].clone(), line, col)?
+            let old = it.maps[id].shift_remove(k)
+            return old ?? Value.Nil
+        }
+        fail err("remove() expects a map, got ${type_name(args[0])}", line, col, 6)
+    }
+    if name == "range" {
+        if args.len() < 1 || args.len() > 3 { fail err("range() takes 1 to 3 arguments, got ${args.len()}", line, col, 5) }
+        let start = if args.len() == 1 { 0.0 } else { want_num(name, args[0].clone(), line, col)? }
+        let stop = if args.len() == 1 { want_num(name, args[0].clone(), line, col)? } else { want_num(name, args[1].clone(), line, col)? }
+        let step = if args.len() == 3 { want_num(name, args[2].clone(), line, col)? } else { 1.0 }
+        if step == 0.0 { fail err("range() step cannot be zero", line, col, 5) }
+        let vals: Vec<Value> = []
+        let x = start
+        let guard = 0u64
+        while (step > 0.0 && x < stop) || (step < 0.0 && x > stop) {
+            vals.push(Value.Num(x))
+            x = x + step
+            guard += 1
+            if guard > 100000000 { fail err("range() is too large", line, col, 5) }
+        }
+        it.lists.push(vals)
+        return Value.List(it.lists.len() - 1)
+    }
+    if name == "clock" {
+        arity(name, args, 0, line, col)?
+        return Value.Num(std.perf.now_ns().to_f64() / 1000000000.0)
+    }
+    if name == "assert" {
+        if args.len() < 1 || args.len() > 2 { fail err("assert() takes 1 or 2 arguments, got ${args.len()}", line, col, 6) }
+        if !truthy(args[0].clone()) {
+            if args.len() == 2 { fail err("assertion failed: ${display(it, args[1].clone())}", line, col, 6) }
+            fail err("assertion failed", line, col, 6)
+        }
+        return Value.Nil
+    }
+    if name == "join" {
+        arity(name, args, 2, line, col)?
+        let id = want_list(name, args[0].clone(), line, col)?
+        let sep = want_str(name, args[1].clone(), line, col)?
+        let parts: Vec<str> = []
+        for x in it.lists[id] { parts.push(display(it, x)) }
+        return Value.Str(std.text.join(parts, sep))
+    }
+    if name == "split" {
+        arity(name, args, 2, line, col)?
+        let s = want_str(name, args[0].clone(), line, col)?
+        let sep = want_str(name, args[1].clone(), line, col)?
+        let vals: Vec<Value> = []
+        if sep == "" {
+            for c in split_chars(s) { vals.push(Value.Str(c.clone())) }
+        } else {
+            for p in s.split(sep) { vals.push(Value.Str(p.clone())) }
+        }
+        it.lists.push(vals)
+        return Value.List(it.lists.len() - 1)
+    }
+    if name == "chars" {
+        arity(name, args, 1, line, col)?
+        let s = want_str(name, args[0].clone(), line, col)?
+        let vals: Vec<Value> = []
+        for c in split_chars(s) { vals.push(Value.Str(c.clone())) }
+        it.lists.push(vals)
+        return Value.List(it.lists.len() - 1)
+    }
+    if name == "upper" || name == "lower" {
+        arity(name, args, 1, line, col)?
+        let s = want_str(name, args[0].clone(), line, col)?
+        let o = ""
+        for i in 0..s.len() {
+            let b = std.text.byte(s, i)
+            if name == "upper" && b >= 97 && b <= 122 { o.push_byte(b - 32) }
+            else if name == "lower" && b >= 65 && b <= 90 { o.push_byte(b + 32) }
+            else { o.push(s[i..i + 1]) }
+        }
+        return Value.Str(o)
+    }
+    if name == "slice" {
+        if args.len() < 2 || args.len() > 3 { fail err("slice() takes 2 or 3 arguments, got ${args.len()}", line, col, 5) }
+        let a = want_num(name, args[1].clone(), line, col)?.trunc()
+        match args[0].clone() {
+            Value.List(id) => {
+                let n = it.lists[id].len().to_f64()
+                let b = if args.len() == 3 { want_num(name, args[2].clone(), line, col)?.trunc() } else { n }
+                let lo = clamp_slice(a, n)
+                let hi = clamp_slice(b, n)
+                let vals: Vec<Value> = []
+                let i = lo
+                while i < hi {
+                    vals.push(it.lists[id][i.to_u64()].clone())
+                    i += 1.0
+                }
+                it.lists.push(vals)
+                return Value.List(it.lists.len() - 1)
+            },
+            Value.Str(s) => {
+                let cs = split_chars(s)
+                let n = cs.len().to_f64()
+                let b = if args.len() == 3 { want_num(name, args[2].clone(), line, col)?.trunc() } else { n }
+                let lo = clamp_slice(a, n)
+                let hi = clamp_slice(b, n)
+                let o = ""
+                let i = lo
+                while i < hi {
+                    o.push(cs[i.to_u64()])
+                    i += 1.0
+                }
+                return Value.Str(o)
+            },
+            _ => fail err("slice() expects a list or string, got ${type_name(args[0])}", line, col, 5),
+        }
+    }
+    if name == "contains" {
+        arity(name, args, 2, line, col)?
+        return call_native(mut it, "has", args, line, col)?
+    }
+    if name == "abs" || name == "floor" || name == "ceil" || name == "round" || name == "sqrt" {
+        arity(name, args, 1, line, col)?
+        let x = want_num(name, args[0].clone(), line, col)?
+        if name == "abs" { return Value.Num(x.abs()) }
+        if name == "floor" { return Value.Num(x.floor()) }
+        if name == "ceil" { return Value.Num(x.ceil()) }
+        if name == "round" { return Value.Num(x.round()) }
+        if x < 0.0 { fail err("sqrt() of a negative number", line, col, 4) }
+        return Value.Num(x.sqrt())
+    }
+    if name == "pow" {
+        arity(name, args, 2, line, col)?
+        let x = want_num(name, args[0].clone(), line, col)?
+        let y = want_num(name, args[1].clone(), line, col)?
+        return Value.Num(x.pow(y))
+    }
+    if name == "min" || name == "max" {
+        if args.len() == 0 { fail err("${name}() needs at least one argument", line, col, name.len()) }
+        let vals: Vec<Value> = []
+        if args.len() == 1 && args[0] is Value.List(id) {
+            for x in it.lists[id] { vals.push(x.clone()) }
+        } else {
+            for x in args { vals.push(x.clone()) }
+        }
+        if vals.len() == 0 { fail err("${name}() of an empty list", line, col, name.len()) }
+        let best = vals[0].clone()
+        for x in vals {
+            let c = cmp_values(x, best)
+            if (name == "min" && c < 0) || (name == "max" && c > 0) { best = x.clone() }
+        }
+        return best
+    }
+    if name == "sort" {
+        arity(name, args, 1, line, col)?
+        let id = want_list(name, args[0].clone(), line, col)?
+        // insertion sort keeps it simple and stable
+        let i = 1u64
+        while i < it.lists[id].len() {
+            let j = i
+            while j > 0 && cmp_values(it.lists[id][j].clone(), it.lists[id][j - 1].clone()) < 0 {
+                let tmp = it.lists[id][j].clone()
+                it.lists[id][j] = it.lists[id][j - 1].clone()
+                it.lists[id][j - 1] = tmp
+                j -= 1
+            }
+            i += 1
+        }
+        return args[0].clone()
+    }
+    if name == "reverse" {
+        arity(name, args, 1, line, col)?
+        match args[0].clone() {
+            Value.List(id) => {
+                let n = it.lists[id].len()
+                let i = 0u64
+                while i < n / 2 {
+                    let tmp = it.lists[id][i].clone()
+                    it.lists[id][i] = it.lists[id][n - 1 - i].clone()
+                    it.lists[id][n - 1 - i] = tmp
+                    i += 1
+                }
+                return args[0].clone()
+            },
+            Value.Str(s) => {
+                let cs = split_chars(s)
+                let o = ""
+                let i = cs.len()
+                while i > 0 {
+                    i -= 1
+                    o.push(cs[i])
+                }
+                return Value.Str(o)
+            },
+            _ => fail err("reverse() expects a list or string, got ${type_name(args[0])}", line, col, 7),
+        }
+    }
+    if name == "ord" {
+        arity(name, args, 1, line, col)?
+        let s = want_str(name, args[0].clone(), line, col)?
+        if s == "" { fail err("ord() of an empty string", line, col, 3) }
+        let d = std.text.decode_char(s, 0)
+        return Value.Num(d.c.to_f64())
+    }
+    if name == "chr" {
+        arity(name, args, 1, line, col)?
+        let n = want_num(name, args[0].clone(), line, col)?
+        if n < 0.0 || n > 1114111.0 || n != n.trunc() { fail err("chr() argument out of range", line, col, 3) }
+        return Value.Str(std.text.from_scalar(n.to_u32()))
+    }
+    if name == "input" {
+        if args.len() > 1 { fail err("input() takes 0 or 1 arguments, got ${args.len()}", line, col, 5) }
+        // show anything printed so far before the prompt
+        if it.out.len() > 0 {
+            let flushed = false
+            std.sys.Stdio.write_out(it.out) catch { std.sys.IoError { .. } => flushed = true }
+            let _ = flushed
+            it.out = ""
+        }
+        if args.len() == 1 {
+            let failed = false
+            std.sys.Stdio.write_out(display(it, args[0])) catch { std.sys.IoError { .. } => failed = true }
+            let _ = failed
+        }
+        if read_stdin_line(mut it) is .Some(l) { return Value.Str(l) }
+        return Value.Nil
+    }
+    fail err("unknown builtin ${name}", line, col, name.len())
+}
+
+fn clamp_slice(x: f64, n: f64) -> f64 {
+    let v = if x < 0.0 { n + x } else { x }
+    if v < 0.0 { 0.0 } else if v > n { n } else { v }
+}
+
+fn norm_index_pub(i: f64, len: u64, line: u64, col: u64) -> u64 fails { LangError } {
+    if i != i.trunc() { fail err("index must be a whole number", line, col, 1) }
+    let k = if i < 0.0 { len.to_i64() + i.to_i64() } else { i.to_i64() }
+    if k < 0 || k.to_u64() >= len { fail err("index ${fmt_num(i)} out of range for length ${len}", line, col, 1) }
+    k.to_u64()
+}
+
+fn key_of(it: Interp, k: Value, line: u64, col: u64) -> str fails { LangError } {
+    match k {
+        Value.Str(s) => s.clone(),
+        Value.Num(n) => fmt_num(n),
+        Value.Bool(b) => if b { "true" } else { "false" },
+        _ => fail err("map keys must be strings or numbers, got ${type_name(k)}", line, col, 1),
+    }
+}
+
+fn newline_at(buf: Vec<u8>) -> Option<u64> {
+    for i in 0..buf.len() {
+        if buf[i] == 10 { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// Reads one line from standard input, without its trailing newline (and a
+/// preceding carriage return). Returns none at end of input.
+fn read_stdin_line(mut it: Interp) -> Option<str> needs { std.sys.Stdio } {
+    loop {
+        if newline_at(it.stdin_buf) is .Some(k) {
+            let end = if k > 0 && it.stdin_buf[k - 1] == 13 { k - 1 } else { k }
+            let text = bytes_text(it.stdin_buf, 0, end)
+            let rest: Vec<u8> = []
+            for i in (k + 1)..it.stdin_buf.len() { rest.push(it.stdin_buf[i]) }
+            it.stdin_buf = rest
+            return Option.Some(text)
+        }
+        if it.stdin_eof {
+            if it.stdin_buf.len() == 0 { return Option.None }
+            let text = bytes_text(it.stdin_buf, 0, it.stdin_buf.len())
+            it.stdin_buf = []
+            return Option.Some(text)
+        }
+        let b = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut b) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 {
+            it.stdin_eof = true
+        } else {
+            for x in std.bytes.Bytes.into_vec(b) { it.stdin_buf.push(x) }
+        }
+    }
+}
+
+fn bytes_text(buf: Vec<u8>, a: u64, b: u64) -> str {
+    let o = std.bytes.Bytes.new()
+    for i in a..b { o.push_byte(buf[i]) }
+    o.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(slice_bytes(buf, a, b)) }
+}
+
+fn slice_bytes(buf: Vec<u8>, a: u64, b: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for i in a..b { o.push(buf[i]) }
+    o
+}
