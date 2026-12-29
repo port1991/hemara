@@ -1,5 +1,7 @@
 # Hemara
 
+[![CI](https://github.com/port1991/hemara/actions/workflows/ci.yml/badge.svg)](https://github.com/port1991/hemara/actions/workflows/ci.yml)
+
 A small scripting language with a REPL, written from scratch in the Blood programming language: lexer, parser, tree-walking interpreter and line editor, with no dependencies.
 
 Hemara is an independent project by zatoshi.dev, built with the Blood programming language. It is not affiliated with or endorsed by the Blood project.
